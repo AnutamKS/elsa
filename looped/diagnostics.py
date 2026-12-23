@@ -15,10 +15,10 @@ import torch
 import yaml
 from tqdm.auto import tqdm
 
-from looped.adapters.ifm_huginn import load_ifm
+from looped.model_loading import load_research_model, check_ouro_training_budget
 from looped.controller import Controller, FixedLoopController
 from looped.evaluate import load_chunks
-from looped.fit_ifm import load_weights, residuals, validation
+from looped.fit_ifm import load_weights, residuals, validation, transfer_state
 from looped.interventions import DirectIntervention
 from looped.model_adapter import resolve_device
 
@@ -58,38 +58,39 @@ def mask_jaccard(path, output, depth):
     return rows
 
 
-def restore_policy(state, variant, plan, device):
+def restore_policy(state, variant, plan, device, precompute_offsets=False):
     if state is None:
         return None
-    if variant.startswith('adapter') or variant.startswith('actadd'):
+    if variant.startswith('adapter') or variant.startswith('actadd') or variant=='pgd_adapter_shared':
         controller = DirectIntervention(state['V'].to(device), plan, shared='_shared' in variant,
                                         static=variant.startswith('actadd'), full_basis=variant.endswith('_full'))
-    elif variant == 'lqr_loop_fixed':
-        controller = FixedLoopController(state['V'].to(device), state['A'].to(device), plan)
+    elif variant in ('lqr_loop_fixed','pgd_fixed_loop'):
+        controller = FixedLoopController(state['V'].to(device), state['A'].to(device), plan,precompute_offsets=precompute_offsets)
     else:
         if variant in ('pgd_projected_k','pgd_sparse_h','pgd_sparse_consistent'):
             from looped.sparse_control import SparseController
-            controller=SparseController(state['V'].to(device),state['A'].to(device),state['active'].tolist(), mode='ste' if variant=='pgd_projected_k' else 'independent')
+            controller=SparseController(state['V'].to(device),state['A'].to(device),state['active'].tolist(), mode='ste' if variant=='pgd_projected_k' else 'independent',precompute_offsets=precompute_offsets)
             controller.fixed_gain_mask=state['fixed_gain_mask'].to(device)
         else:
             mode={'lqr_loop_costs':'loop','lqr_diagonal_costs':'diagonal','lqr_identity_costs':'identity'}.get(variant,'full')
-            controller = Controller(state['V'].to(device), state['A'].to(device), state['active'].tolist(), compensate=variant != 'lqr_no_disturbance',cost_mode=mode)
+            controller = Controller(state['V'].to(device), state['A'].to(device), state['active'].tolist(), compensate=variant != 'lqr_no_disturbance',cost_mode=mode,precompute_offsets=precompute_offsets)
     controller.load_state_dict(state, strict=True)
     return controller.eval().requires_grad_(False)
 
 
 def load_variant(config, path, variant, device, depth=None):
-    model, tokenizer = load_ifm(config['artifact'], depth=depth or config['depth'], device=device)
+    model, tokenizer = load_research_model(config,device,depth=depth)
     if 'unshared' in variant:
         if depth is not None and depth != config['depth']:
             raise ValueError('Unshared plant has no defined unseen-depth policy')
+        check_ouro_training_budget(model,config,unshared=True,optimizer='none')
         model = model.unroll()
     record = load_weights(path, model) if path else {}
     trained_plan = model.stage_plan() if depth is None or depth == config['depth'] else None
     if trained_plan is None:
         from looped.model_adapter import stage_plan
-        trained_plan = stage_plan(config['depth'],1,2,1)
-    controller = restore_policy(record.get('controller'), variant, trained_plan, device)
+        trained_plan = stage_plan(config['depth'],0,model.core_layers,0) if config.get('model_type')=='ouro' else stage_plan(config['depth'],1,2,1)
+    controller = restore_policy(record.get('controller'), variant, trained_plan, device,config.get('precompute_offsets',False))
     return model, tokenizer, controller
 
 
@@ -99,7 +100,7 @@ def capture_states(model, batch, example, seed, controller=None, scale=1.):
     def capture(stage, before, after, anchor):
         record['states'].append(before.detach().cpu())
         record['outputs'].append(after.detach().cpu())
-        record['anchors'].append(anchor.detach().cpu() if anchor is not None else None)
+        record['anchors'].append(transfer_state(anchor,'cpu'))
     callback, traces = controller.rollout() if controller is not None else (None, [])
     if callback is not None:
         def scaled(stage, hidden):
@@ -111,7 +112,7 @@ def capture_states(model, batch, example, seed, controller=None, scale=1.):
 
 
 def on_device(record, device):
-    return {k:[v.to(device) if v is not None else None for v in values] for k, values in record.items()}
+    return transfer_state(record,device)
 
 
 def spectrum(data, rank):
@@ -130,7 +131,7 @@ def spectrum(data, rank):
 @torch.no_grad()
 def activations(config, paths, output, device, sequences):
     output.mkdir(parents=True, exist_ok=True)
-    dense, tokenizer = load_ifm(config['artifact'], depth=config['depth'], device=device)
+    dense, tokenizer = load_research_model(config,device)
     samples = load_chunks(config['validation_data'], tokenizer, config['seq_len'], sequences)
     teacher = [capture_states(dense, row[None].to(device), i, config['seed'])[0] for i,row in enumerate(tqdm(samples, desc='Held-out dense states'))]
     del dense
@@ -148,13 +149,14 @@ def activations(config, paths, output, device, sequences):
             forcing = residuals(model, record, i, config['seed']) if isinstance(policy, (Controller, FixedLoopController)) else None
             for s in plan:
                 j = s.index
-                delta = record['outputs'][j] - model.transition(s, record['states'][j])
+                teacher_output=model.teacher_transition(s,record['states'][j],record) if hasattr(model,'teacher_transition') else model.transition(s,record['states'][j])
+                delta = record['outputs'][j].float() - teacher_output.float()
                 blocks[j].append(delta.flatten(0,1).cpu())
-                e = record['states'][j] - student['states'][j]
+                e = record['states'][j].float() - student['states'][j].float()
                 errors[j].append(float(e.square().sum()/record['states'][j].square().sum().clamp_min(1e-12)))
                 if forcing is not None:
                     V = policy.V
-                    target_error = (record['states'][j+1]-student['states'][j+1] if j+1<len(plan) else record['outputs'][j]-student['outputs'][j]) @ V
+                    target_error = (record['states'][j+1]-student['states'][j+1] if j+1<len(plan) else record['outputs'][j]-student['outputs'][j]).float() @ V
                     a = policy.A[j]
                     u = traces[j][2]
                     b = -a if s.region == 'core' or variant == 'lqr_all' else torch.zeros_like(a)

@@ -44,6 +44,8 @@ def eligible_weights(model: nn.Module, blocks, scope: str = "core"):
     """Unique Linear weight parameters from selected physical/clone blocks."""
     if scope not in {"core", "all"}:
         raise ValueError(f"Unknown pruning scope: {scope}")
-    selected = {id(m.weight) for region, block in blocks if scope == "all" or region == "core"
-                for m in block.modules() if isinstance(m, nn.Linear)}
+    eligible_block = getattr(model, "is_eligible_block", lambda block: True)
+    eligible_linear=getattr(model,"is_eligible_linear",lambda block,module: True)
+    selected = {id(m.weight) for region, block in blocks if (scope == "all" or region == "core") and eligible_block(block)
+                for m in block.modules() if isinstance(m, nn.Linear) and eligible_linear(block,m)}
     return {name: p for name, p in model.named_parameters() if id(p) in selected}

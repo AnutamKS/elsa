@@ -11,7 +11,7 @@ import torch
 from tqdm.auto import tqdm
 import yaml
 
-from looped.adapters.ifm_huginn import REVISION, load_ifm
+from looped.model_loading import load_research_model, model_revision, check_ouro_training_budget
 from looped.controller import Controller, FixedLoopController
 from looped.elsa_bridge import make_optimizer
 from looped.evaluate import DATASET_REVISION, load_chunks
@@ -49,6 +49,16 @@ def memory(device):
 
 def guard(device, limit):
     used = memory(device)
+    if used > limit and device.type == 'mps':
+        # The driver figure includes cached allocator blocks. Release only
+        # unused cache, then enforce the configured live device budget.
+        torch.mps.synchronize()
+        torch.mps.empty_cache()
+        used=memory(device)
+    elif used > limit and device.type == 'cuda':
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
+        used=memory(device)
     if used > limit:
         raise RuntimeError(f'Device allocation {used:.2f} GiB exceeds configured budget {limit} GiB')
     return used
@@ -89,6 +99,13 @@ def validation(model, tokens, device, seed, controller=None):
     return {'nll': total / count, 'perplexity': math.exp(total / count), 'predicted_tokens': count}
 
 
+def transfer_state(value, device):
+    """Move structured model-specific teacher state without dropping histories."""
+    if isinstance(value,torch.Tensor):return value.detach().to(device)
+    if isinstance(value,dict):return {k:transfer_state(v,device) for k,v in value.items()}
+    if isinstance(value,(tuple,list)):return type(value)(transfer_state(v,device) for v in value)
+    return value
+
 def teacher_cache(config, train, model, device, directory):
     directory.mkdir(parents=True, exist_ok=True)
     for i, row in enumerate(tqdm(train, desc='Caching dense teacher states', unit='seq')):
@@ -96,7 +113,7 @@ def teacher_cache(config, train, model, device, directory):
         def capture(stage, before, after, anchor):
             states.append(before.detach().cpu())
             outputs.append(after.detach().cpu())
-            anchors.append(None if anchor is None else anchor.detach().cpu())
+            anchors.append(transfer_state(anchor,'cpu'))
         with torch.no_grad():
             model(row[None].to(device), capture=capture, example_ids=[i], seed=config['seed'])
         torch.save({'states': states, 'outputs': outputs, 'anchors': anchors}, directory / f'{i:05d}.pt')
@@ -104,10 +121,12 @@ def teacher_cache(config, train, model, device, directory):
 
 def cache_record(directory, i, device):
     record = torch.load(directory / f'{i:05d}.pt', map_location='cpu', weights_only=True)
-    return {key: [x.to(device) if x is not None else None for x in values] for key, values in record.items()}
+    return transfer_state(record,device)
 
 
 def next_boundary(model, stage, output, record, example, seed):
+    if hasattr(model,"next_boundary"):
+        return model.next_boundary(stage,output,record,example,seed)
     plan = model.stage_plan()
     if stage.index == len(plan) - 1:
         return output
@@ -124,6 +143,8 @@ def next_boundary(model, stage, output, record, example, seed):
 
 
 def stage_map(model, stage, hidden, record, example, seed):
+    if hasattr(model,'teacher_transition'):
+        return model.teacher_transition(stage,hidden,record)
     return next_boundary(model, stage, model.transition(stage, hidden), record, example, seed)
 
 
@@ -133,7 +154,7 @@ def residuals(model, record, example, seed):
     for stage in model.stage_plan():
         s = stage.index
         target = record['states'][s + 1] if s + 1 < len(record['states']) else record['outputs'][s]
-        result.append(target - stage_map(model, stage, record['states'][s], record, example, seed))
+        result.append(target.float() - stage_map(model, stage, record['states'][s], record, example, seed).float())
     return result
 
 
@@ -143,8 +164,13 @@ def calibrate(model, config, directory, device, basis=None):
     samples = min(config['calibration_sequences'], config['steps'])
     records = [cache_record(directory, i, device) for i in range(samples)]
     if basis is None:
-        data = torch.cat([x.reshape(-1, model.width).cpu() for i, r in enumerate(records)
-                          for x in residuals(model, r, i, config['seed'])])
+        rows=[]
+        for i,record in enumerate(records):
+            for x in residuals(model,record,i,config['seed']):
+                flat=x.reshape(-1,model.width)
+                n=min(len(flat),config.get('svd_tokens_per_stage',len(flat)))
+                rows.append(flat[torch.linspace(0,len(flat)-1,n,device=flat.device).long()].cpu())
+        data=torch.cat(rows)
         _, singular, vectors = torch.linalg.svd(data, full_matrices=False)
         basis = vectors[:rank].T.contiguous().to(device)
         energy = float(singular[:rank].square().sum() / singular.square().sum().clamp_min(1e-12))
@@ -159,8 +185,8 @@ def calibrate(model, config, directory, device, basis=None):
             for i, record in enumerate(records):
                 h = record['states'][stage.index]
                 tangent = basis[:, k] * eps
-                plus = stage_map(model, stage, h + tangent, record, i, config['seed'])
-                minus = stage_map(model, stage, h - tangent, record, i, config['seed'])
+                plus = stage_map(model, stage, (h.float() + tangent).to(h.dtype), record, i, config['seed']).float()
+                minus = stage_map(model, stage, (h.float() - tangent).to(h.dtype), record, i, config['seed']).float()
                 values.append(((plus - minus) @ basis / (2 * eps)).mean(dim=(0,1)))
             columns.append(torch.stack(values).mean(0))
         dynamics.append(torch.stack(columns, dim=1))
@@ -175,7 +201,7 @@ def controller_loss(model, controller, batch, record, targets, index, config):
     for s, (forecast, estimate, u, hidden) in enumerate(traces):
         valid_horizon = min(forecast.shape[-2], targets.shape[-2] - s)
         forecast_error.append((forecast[..., :valid_horizon, :] - targets[..., s:s + valid_horizon, :]).square().mean())
-        estimate_error.append((estimate - ((record['states'][s] - hidden.detach()) @ controller.V)).square().mean())
+        estimate_error.append((estimate - ((record['states'][s].float() - hidden.detach().float()) @ controller.V)).square().mean())
         effort.append(u.square().mean())
     d, e, u = (torch.stack(x).mean() for x in (forecast_error, estimate_error, effort))
     cost_reg = sum((x - torch.eye(controller.V.shape[1], device=batch.device)).square().mean() for x in controller.costs())
@@ -199,7 +225,8 @@ def run(config, variant):
     (out / 'config.json').write_text(json.dumps(config, indent=2))
     log = out / 'metrics.jsonl'
     log.write_text('')
-    model, tokenizer = load_ifm(config['artifact'], depth=config['depth'], device=device)
+    model, tokenizer = load_research_model(config,device)
+    estimate=check_ouro_training_budget(model,config,unshared=variant=='elsa_unshared',steering=variant.startswith('lqr_'))
     # Use identical train chunks across all arms. The steering arms add a
     # recovery phase initialized from the completed shared ELSA checkpoint.
     train = train_chunks(config['train_data'], tokenizer, config['seq_len'], config['steps'])
@@ -230,9 +257,9 @@ def run(config, variant):
         basis, dynamics, energy = calibrate(model, config, cache, device)
         active = set(active_stages(model.stage_plan(), 'all' if variant == 'lqr_all' else 'loop'))
         if variant == 'lqr_loop_fixed':
-            controller = FixedLoopController(basis, dynamics, model.stage_plan())
+            controller = FixedLoopController(basis, dynamics, model.stage_plan(),precompute_offsets=config.get('precompute_offsets',False))
         else:
-            controller = Controller(basis, dynamics, [s.index in active for s in model.stage_plan()])
+            controller = Controller(basis, dynamics, [s.index in active for s in model.stage_plan()],precompute_offsets=config.get('precompute_offsets',False))
         control_opt = torch.optim.Adam(controller.parameters(), lr=config['controller_lr'])
         print(f'Basis energy on calibration: {energy:.4f}; active stages: {sorted(active)}')
     bar = tqdm(range(config['steps']), desc=variant, unit='step')
@@ -303,9 +330,10 @@ def run(config, variant):
     zeros = sum(p.numel() - int(p.count_nonzero()) for p in selected.values())
     summary = {'variant': variant, 'initial': initial, 'final': final, 'sparsity': zeros / count,
                'eligible_weights': count, 'distinct_parameters': sum(p.numel() for p in model.parameters()),
-               'seconds': time.perf_counter() - start, 'model_revision': REVISION, 'dataset_revision': DATASET_REVISION,
+               'seconds': time.perf_counter() - start, 'model_revision': model_revision(config), 'dataset_revision': DATASET_REVISION,
                'upstream_parity': 'pending CUDA', 'steering_recovery_extra_steps': config['steps'] if steering else 0,
-               'controller_parameters': sum(p.numel() for p in controller.parameters()) if controller is not None else 0}
+               'controller_parameters': sum(p.numel() for p in controller.parameters()) if controller is not None else 0,
+               'memory_estimate_gib':estimate, 'prune_physical_layers':config.get('prune_physical_layers')}
     (out / 'summary.json').write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
 

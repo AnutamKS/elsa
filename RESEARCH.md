@@ -114,3 +114,7 @@ Observed result on MPS with the existing 50-step pilot config: `lqr_loop_fixed` 
 ## Mechanism experiments
 
 See [MECHANISM_STUDY.md](MECHANISM_STUDY.md) for the matched same-checkpoint recovery study, controller-disabled evaluation, activation diagnostics, observed findings, and sequential remaining-matrix launchers.
+
+## Scaling targets
+
+See [OURO_SCALING.md](OURO_SCALING.md) for Ouro dense and optimizer feasibility, full-core matched PGD preparation, and the separate prepared ARLoop-0.6B comparison. The larger-model experiments use isolated output directories and feasibility gates.

@@ -79,3 +79,21 @@ class SparseControllerTests(unittest.TestCase):
         loss.backward()
         self.assertTrue(torch.isfinite(policy.H.grad).all())
         self.assertTrue(policy.H.grad.abs().sum()>0)
+
+
+class AffineMapTests(unittest.TestCase):
+    def test_precomputed_affine_maps_match_receding_solve(self):
+        from looped.controller import affine_maps, apply_affine_map
+        from looped.sparse_control import conditional_values, conditional_offset
+        torch.manual_seed(71)
+        A=torch.randn(5,4,4)*.2; B=-A;Q=R=Qf=torch.eye(4)
+        P,K=riccati(A,B,Q,R,Qf)
+        maps=affine_maps(A,B,R,P,K)
+        H=torch.randn_like(A)*.1
+        P_h=conditional_values(A,B,Q,R,Qf,H)
+        sparse_maps=affine_maps(A,B,R,P_h,H,fixed_feedback=True)
+        P0,K0=riccati(A,B,Q,R,Qf)
+        for s in range(len(A)):
+            forecast=torch.randn(2,3,len(A)-s,4)
+            torch.testing.assert_close(apply_affine_map(forecast,maps[s]),affine_offset(A,B,R,P0,K0,forecast,s))
+            torch.testing.assert_close(apply_affine_map(forecast,sparse_maps[s]),conditional_offset(A,B,R,P_h,H,forecast,s))

@@ -11,8 +11,8 @@ import torch
 from tqdm.auto import tqdm
 import yaml
 
-from looped.adapters.ifm_huginn import REVISION, load_ifm
-from looped.controller import Controller
+from looped.model_loading import load_research_model, model_revision, check_ouro_training_budget
+from looped.controller import Controller, FixedLoopController
 from looped.elsa_bridge import make_optimizer
 from looped.evaluate import DATASET_REVISION, load_chunks
 from looped.fit_ifm import (cache_record, calibrate, controller_loss, guard, load_weights,
@@ -22,13 +22,14 @@ from looped.losses import next_token_nll
 from looped.masks import feasible_24, project_24
 from looped.model_adapter import active_stages, eligible_weights, resolve_device
 from looped.sparse_control import SparseController
+from looped.pgd import MasterPGD
 
 DIRECT = ('actadd_shared', 'actadd_loop', 'adapter_shared', 'adapter_loop',
           'adapter_shared_full', 'adapter_loop_full')
 LQR = ('lqr_controller_only', 'lqr_fixed_mask', 'lqr_joint', 'lqr_fixed_costs',
        'lqr_no_disturbance', 'lqr_static_residuals', 'lqr_fixed_dynamics',
        'lqr_diagonal_costs', 'lqr_loop_costs', 'lqr_identity_costs', 'lqr_perp')
-PGD = ('pgd_plant', 'pgd_dense', 'pgd_projected_k', 'pgd_sparse_h', 'pgd_sparse_consistent')
+PGD = ('pgd_shared_init', 'pgd_unshared_init','pgd_plant', 'pgd_dense', 'pgd_projected_k', 'pgd_sparse_h', 'pgd_sparse_consistent')
 ARMS = ('elsa_recovery', 'shared_to_unshared', 'elsa_shared_budget', 'elsa_unshared_budget', *DIRECT, *LQR, *PGD)
 
 
@@ -63,7 +64,7 @@ def set_controller_trainability(controller, trainable, fixed_costs):
 
 
 def objective(model, intervention, batch, index, config, record=None, target=None):
-    if isinstance(intervention, Controller):
+    if isinstance(intervention, (Controller,FixedLoopController)):
         loss, metrics = controller_loss(model, intervention, batch, record, target, index, config)
         if isinstance(intervention, SparseController):
             gap = intervention.consistency()
@@ -118,7 +119,7 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
     metrics.write_text('')
     torch.manual_seed(config['seed'])
     device = resolve_device(config['device'])
-    model, tokenizer = load_ifm(config['artifact'], depth=config['depth'], device=device)
+    model, tokenizer = load_research_model(config,device)
     train = train_chunks(config['train_data'], tokenizer, config['seq_len'], config['steps'])
     val = load_chunks(config['validation_data'], tokenizer, config['seq_len'], config['validation_sequences'])
     pgd = arm in PGD
@@ -126,33 +127,36 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
     sparsity = config.get("sparsity", .5)
     if pattern != "2:4" and not arm.endswith("_budget"):
         raise ValueError("Unstructured sweep currently supports dense-initialized ELSA budget arms")
-    learning_lqr = arm in LQR or (pgd and arm != 'pgd_plant')
-    direct = arm in DIRECT
+    learning_lqr = arm in LQR or (pgd and arm not in ('pgd_plant','pgd_shared_init','pgd_unshared_init','pgd_adapter_shared'))
+    direct = arm in DIRECT or arm=='pgd_adapter_shared'
     controller_only = arm == 'lqr_controller_only'
     fixed_mask = arm == 'lqr_fixed_mask'
     fixed_costs = arm in ('lqr_fixed_costs', 'lqr_identity_costs')
     budget = arm.endswith('_budget')
-    unshared = arm in ('elsa_unshared_budget', 'shared_to_unshared')
-    shared_checkpoint = source / 'elsa_shared' / 'weights.pt'
+    unshared = arm in ('elsa_unshared_budget', 'shared_to_unshared','pgd_unshared_init')
+    estimate=check_ouro_training_budget(model,config,unshared=unshared,optimizer='pgd' if pgd else 'admm',steering=learning_lqr or direct)
+    shared_checkpoint = source / config.get('shared_init_variant','elsa_shared') / 'weights.pt'
     source_sha = None
     cache = root / f'teacher-{config["steps"]}steps-seed{config["seed"]}'
     if learning_lqr or direct:
         # Reuse the original teacher cache only for identical tokenization, depth, and seed.
-        original = source / 'teacher_cache'
-        original_marker = original / 'config.json'
-        cache_fields = ('artifact','train_data','seed','depth','seq_len','steps')
-        if original_marker.exists() and all(json.loads(original_marker.read_text()).get(k) == config[k] for k in cache_fields):
-            cache = original
+        cache_fields=('artifact','train_data','seed','depth','seq_len','steps','model_type','dtype')
+        cache_fields=tuple(key for key in cache_fields if key in config)
+        candidates=[source/'teacher_cache',source/f'teacher-{config["steps"]}steps-seed{config["seed"]}']
+        original=next((p for p in candidates if (p/'config.json').exists() and all(json.loads((p/'config.json').read_text()).get(k)==config[k] for k in cache_fields)),None)
+        if original is not None:
+            cache=original
         else:
             marker = cache / 'config.json'
             if not marker.exists() or any(json.loads(marker.read_text()).get(k) != config[k] for k in cache_fields):
                 teacher_cache(config, train, model, device, cache)
                 marker.write_text(json.dumps(config))
-    if not budget:
+    if not budget and arm not in ('pgd_shared_init','pgd_unshared_init'):
         if not shared_checkpoint.exists():
             raise FileNotFoundError(shared_checkpoint)
-        source_config = json.loads((source / 'elsa_shared' / 'config.json').read_text())
-        for key in ('artifact', 'seed', 'depth', 'seq_len', 'train_data', 'validation_data', 'validation_sequences'):
+        source_config = json.loads((shared_checkpoint.parent / 'config.json').read_text())
+        for key in ('artifact', 'seed', 'depth', 'seq_len', 'train_data', 'validation_data', 'validation_sequences', 'model_type', 'dtype', 'prune_physical_layers'):
+            if key not in config:continue
             if source_config[key] != config[key]:
                 raise ValueError(f'Shared checkpoint config mismatch: {key}')
         digest=hashlib.sha256()
@@ -166,23 +170,31 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
         model = model.unroll()
     model.checkpoint_blocks = config['checkpoint_blocks']
     selected = eligible_weights(model, model.enumerate_physical_layers(), 'core')
-    initial = validation(model, val, device, config['seed']) if unshared else initial_shared
-    if unshared and abs(initial['nll'] - initial_shared['nll']) > 1e-5:
-        raise RuntimeError('Dense or sparse clone parity failed')
+    clone_initial=validation(model,val,device,config['seed']) if unshared else initial_shared
+    if unshared and abs(clone_initial['nll']-initial_shared['nll'])>1e-5:raise RuntimeError('Dense or sparse clone parity failed')
+    if arm in ('pgd_shared_init','pgd_unshared_init'):
+        from looped.ouro_projection import project_fast_24
+        with torch.no_grad():
+            for p in selected.values():p.copy_(project_fast_24(p)[0])
+        initial=validation(model,val,device,config['seed'])
+    else:
+        initial=clone_initial
     intervention = None
     if learning_lqr or direct:
         basis, dynamics, energy = calibrate(model, config, cache, device)
         if learning_lqr:
             active = set(active_stages(model.stage_plan(), 'loop'))
-            if arm in ('pgd_projected_k','pgd_sparse_h','pgd_sparse_consistent'):
+            if arm=='pgd_fixed_loop':
+                intervention=FixedLoopController(basis,dynamics,model.stage_plan(),precompute_offsets=config.get('precompute_offsets',False))
+            elif arm in ('pgd_projected_k','pgd_sparse_h','pgd_sparse_consistent'):
                 intervention = SparseController(basis,dynamics,[s.index in active for s in model.stage_plan()],
                                                 mode='ste' if arm=='pgd_projected_k' else 'independent',
-                                                mu=config.get('mu',.1) if arm=='pgd_sparse_consistent' else 0.)
+                                                mu=config.get('mu',.1) if arm=='pgd_sparse_consistent' else 0.,precompute_offsets=config.get('precompute_offsets',False))
             else:
                 intervention = Controller(basis, dynamics, [s.index in active for s in model.stage_plan()],
                                       compensate=arm != 'lqr_no_disturbance',
                                       cost_mode={'lqr_diagonal_costs':'diagonal','lqr_loop_costs':'loop','lqr_identity_costs':'identity'}.get(arm,'full'),
-                                      r_scale=config.get('r_scale',1.))
+                                      r_scale=config.get('r_scale',1.),precompute_offsets=config.get('precompute_offsets',False))
         else:
             intervention = DirectIntervention(basis, model.stage_plan(), shared='_shared' in arm,
                                               static=arm.startswith('actadd'), full_basis=arm.endswith('_full'))
@@ -198,7 +210,10 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
                                        steps=config['steps'], projection_mode=config['projection_mode'], sparsity=sparsity, pattern=pattern)
     elif fixed_mask or pgd:
         set_plant_trainability(model, selected, True)
-        opt = torch.optim.SGD(selected.values(), lr=config['lr']) if pgd else torch.optim.Adam(selected.values(), lr=config['lr'], betas=(.9,.95), foreach=False)
+        if pgd:
+            opt=MasterPGD(selected.values(),lr=config.get('pgd_lr',config['lr'])) if config.get('model_type') in ('ouro','arloop') else torch.optim.SGD(selected.values(),lr=config.get('pgd_lr',config['lr']))
+        else:
+            opt=torch.optim.Adam(selected.values(),lr=config['lr'],betas=(.9,.95),foreach=False)
     else:
         set_plant_trainability(model, selected, False)
         opt = None
@@ -232,7 +247,7 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
                 for stage in model.stage_plan():
                     s=stage.index
                     truth=record['states'][s+1] if s+1<len(model.stage_plan()) else record['outputs'][s]
-                    delta=truth-stage_map(model,stage,record['states'][s],record,i,config['seed'])
+                    delta=truth.float()-stage_map(model,stage,record['states'][s],record,i,config['seed']).float()
                     orthogonal=delta-(delta@intervention.V)@intervention.V.T
                     errors.append(orthogonal.square().mean())
                 perpendicular=torch.stack(errors).mean()
@@ -249,7 +264,7 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
             if projecting:
                 phase.update(residual_stats(opt, selected, previous))
             del previous
-            if fixed_mask or pgd:
+            if fixed_mask or (pgd and not isinstance(opt,MasterPGD)):
                 with torch.no_grad():
                     for name, p in selected.items():
                         if pgd:
@@ -312,7 +327,8 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
     if pgd and config.get('fixed_mask_recovery_steps',0):
         masks={name:project_24(p)[1] for name,p in selected.items()}
         if isinstance(intervention,SparseController): intervention.freeze_support()
-        recovery=torch.optim.SGD(selected.values(),lr=config['lr'])
+        recovery=MasterPGD(selected.values(),lr=config.get('pgd_lr',config['lr'])) if config.get('model_type') in ('ouro','arloop') else torch.optim.SGD(selected.values(),lr=config.get('pgd_lr',config['lr']))
+        if isinstance(recovery,MasterPGD):recovery.freeze_support()
         for n in tqdm(range(config['fixed_mask_recovery_steps']),desc='PGD fixed-support recovery'):
             i=n%len(train);batch=train[i:i+1].to(device)
             record=cache_record(cache,i,device) if learning_lqr else None
@@ -326,7 +342,7 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
                 for name,p in selected.items():p.masked_fill_(~masks[name],0)
             if intervention is not None:
                 set_plant_trainability(model,selected,False)
-                target=torch.stack(residuals(model,record,i,config['seed']),dim=-2)@intervention.V
+                target=torch.stack(residuals(model,record,i,config['seed']),dim=-2)@intervention.V if learning_lqr else None
                 if h_opt is not None:
                     intervention.requires_grad_(False);H.requires_grad_(True)
                     h_opt.zero_grad(set_to_none=True)
@@ -361,15 +377,15 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
         final = validation(model, val, device, config['seed'])
         save_weights(out / 'recovered_weights.pt', selected)
     disabled = validation(model, val, device, config['seed']) if intervention is not None else final
-    summary = {'variant': arm, 'initial': initial, 'initial_shared': initial_shared, 'after_projection': projected_final,
+    summary = {'variant': arm, 'initial': initial, 'initial_shared': initial_shared,'preprojection_clone_initial':clone_initial, 'after_projection': projected_final,
                'final': final, 'controller_disabled': disabled, 'steps': config['steps'], 'seed': config['seed'],
                'plant_updates': 0 if controller_only else config['steps'] + (config.get('fixed_mask_recovery_steps',0) if pgd or budget else 0),
                'controller_updates': config['steps'] + (config.get('fixed_mask_recovery_steps',0) if pgd else 0) if intervention is not None else 0,
                'fixed_support_recovery_steps':config.get('fixed_mask_recovery_steps',0) if pgd or budget else 0,
                'controller_parameters': sum(p.numel() for p in intervention.parameters()) if intervention is not None else 0,
                'eligible_weights': sum(p.numel() for p in selected.values()), 'sparsity': 1 - sum(int(p.count_nonzero()) for p in selected.values())/sum(p.numel() for p in selected.values()),
-               'seconds': time.perf_counter()-start, 'model_revision': REVISION, 'dataset_revision': DATASET_REVISION,
-               'depth': config['depth'], 'source_checkpoint_sha256':source_sha, 'pattern':pattern, 'target_sparsity':sparsity, 'upstream_parity': 'pending CUDA'}
+               'seconds': time.perf_counter()-start, 'model_revision': model_revision(config), 'dataset_revision': DATASET_REVISION,
+               'depth': config['depth'], 'memory_estimate_gib':estimate,'prune_physical_layers':config.get('prune_physical_layers'),'source_checkpoint_sha256':source_sha, 'pattern':pattern, 'target_sparsity':sparsity, 'upstream_parity': 'pending CUDA'}
     (out / 'summary.json').write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
     return summary

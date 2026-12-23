@@ -2,7 +2,7 @@
 import torch
 from torch import nn
 
-from looped.controller import Controller, riccati, solve
+from looped.controller import Controller, riccati, solve, affine_maps, apply_affine_map
 from looped.masks import project_24
 
 
@@ -29,8 +29,8 @@ def conditional_offset(A,B,R,P,H,disturbances,start):
 
 class SparseController(Controller):
     """Actual 2:4 feedback in the forward path, with conditional offset synthesis."""
-    def __init__(self,basis,dynamics,active,mode='independent',mu=0.):
-        super().__init__(basis,dynamics,active)
+    def __init__(self,basis,dynamics,active,mode='independent',mu=0.,precompute_offsets=False):
+        super().__init__(basis,dynamics,active,precompute_offsets=precompute_offsets)
         if basis.shape[1]%4:
             raise ValueError('2:4 controller rank must be divisible by four')
         self.mode,self.mu=mode,mu
@@ -39,15 +39,23 @@ class SparseController(Controller):
             with torch.no_grad():
                 A=self.A; B=-A*self.active[:,None,None]
                 Q,R,Qf=self.costs()
-                _,K=riccati(A,B,Q,R,Qf)
-                H=project_24(torch.stack(K))[0]
+                if self.precompute_offsets:
+                    _,K=riccati(A.cpu(),B.cpu(),Q.cpu(),R.cpu(),Qf.cpu())
+                    H=project_24(torch.stack(K))[0].to(A.device)
+                else:
+                    _,K=riccati(A,B,Q,R,Qf)
+                    H=project_24(torch.stack(K))[0]
             self.H=nn.Parameter(H)
 
     def feedback(self):
         A=self.A; B=-A*self.active[:,None,None]
         Q,R,Qf=self.costs()
-        _,K=riccati(A,B,Q,R,Qf)
-        dense=torch.stack(K)
+        if self.precompute_offsets:
+            _,K=riccati(A.cpu(),B.cpu(),Q.cpu(),R.cpu(),Qf.cpu())
+            dense=torch.stack(K).to(A.device)
+        else:
+            _,K=riccati(A,B,Q,R,Qf)
+            dense=torch.stack(K)
         if self.mode=='ste':
             projected=dense.masked_fill(~self.fixed_gain_mask,0) if self.fixed_gain_mask.numel() else project_24(dense)[0]
             H=dense+(projected-dense).detach()
@@ -67,7 +75,13 @@ class SparseController(Controller):
 
     def rollout(self):
         A,B,Q,R,Qf,K,H=self.feedback()
-        P=conditional_values(A,B,Q,R,Qf,H)
+        if self.precompute_offsets:
+            cpu_A,cpu_B,cpu_Q,cpu_R,cpu_Qf,cpu_H=(x.cpu() for x in (A,B,Q,R,Qf,H))
+            P=conditional_values(cpu_A,cpu_B,cpu_Q,cpu_R,cpu_Qf,cpu_H)
+            maps=[x.to(A.device) for x in affine_maps(cpu_A,cpu_B,cpu_R,P,cpu_H,fixed_feedback=True)]
+        else:
+            P=conditional_values(A,B,Q,R,Qf,H)
+            maps=None
         traces=[]; predicted_error=None; rank=self.V.shape[1]
         def intervene(stage,hidden):
             nonlocal predicted_error
@@ -75,7 +89,7 @@ class SparseController(Controller):
             features=self.features(hidden.float())
             forecast=self.forecast[s](features).reshape(*features.shape[:-1],len(A)-s,rank)
             estimate=torch.zeros_like(features) if predicted_error is None else predicted_error+self.innovation[s](features)
-            offset=conditional_offset(A,B,R,P,H,forecast,s)
+            offset=apply_affine_map(forecast,maps[s]) if maps is not None else conditional_offset(A,B,R,P,H,forecast,s)
             u=(-estimate@H[s].T-offset)*self.active[s]
             predicted_error=estimate@A[s].T+u@B[s].T+forecast[...,0,:]
             traces.append((forecast,estimate,u,hidden))

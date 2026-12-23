@@ -39,6 +39,35 @@ def affine_offset(A, B, R, P, K, disturbances, start):
     return k
 
 
+def affine_maps(A, B, R, P, K, *, fixed_feedback=False, first_only=False):
+    """Linear maps from each remaining forecast vector to an affine offset.
+
+    The reverse recursion operates on rank-by-rank matrices once per policy,
+    rather than solving repeatedly for every token at every receding horizon.
+    """
+    rank=A.shape[-1]
+    p_maps=A.new_empty((0,rank,rank))
+    offsets=[]
+    for j in range(len(A)-1,-1,-1):
+        a,b,k=A[j],B[j],K[j]
+        r=R[j] if R.ndim==3 else R
+        nxt=P[j+1]
+        v=torch.cat((nxt.unsqueeze(0),p_maps),dim=0)
+        right=solve(r+b.T@nxt@b,b.T).T
+        offset=v@right
+        L=a-b@k
+        p_maps=v@L
+        if fixed_feedback:
+            p_maps=p_maps+offset@(k.T@r-L.T@nxt@b).T
+        if not first_only or j==0:
+            offsets.insert(0,offset)
+    return offsets
+
+
+def apply_affine_map(forecast, mapping):
+    return torch.einsum('...jr,jrk->...k',forecast,mapping)
+
+
 class Costs(nn.Module):
     def __init__(self, rank, *, mode='full', stages=None, r_scale=1.):
         super().__init__()
@@ -68,7 +97,7 @@ class Costs(nn.Module):
 
 
 class Controller(nn.Module):
-    def __init__(self, basis, dynamics, active, compensate=True, cost_mode='full', r_scale=1.):
+    def __init__(self, basis, dynamics, active, compensate=True, cost_mode='full', r_scale=1., precompute_offsets=False):
         super().__init__()
         width, rank = basis.shape
         stages = len(dynamics)
@@ -76,6 +105,7 @@ class Controller(nn.Module):
         self.register_buffer('A', dynamics.float())
         self.register_buffer('active', torch.tensor(active, device=basis.device, dtype=torch.bool))
         self.compensate = compensate
+        self.precompute_offsets=precompute_offsets
         self.costs = Costs(rank, mode=cost_mode, stages=stages, r_scale=r_scale)
         self.features = nn.Linear(width, rank)
         self.forecast = nn.ModuleList(nn.Linear(rank, (stages - s) * rank) for s in range(stages))
@@ -89,7 +119,16 @@ class Controller(nn.Module):
         A = self.A
         B = -A * self.active[:, None, None]
         Q, R, Qf = self.costs()
-        P, K = riccati(A, B, Q, R, Qf)
+        if self.precompute_offsets:
+            # Small differentiable synthesis runs on CPU once for the entire
+            # trajectory; forecast application stays on the model device.
+            cpu_A,cpu_B,cpu_Q,cpu_R,cpu_Qf=(x.cpu() for x in (A,B,Q,R,Qf))
+            P,K_cpu=riccati(cpu_A,cpu_B,cpu_Q,cpu_R,cpu_Qf)
+            maps=[x.to(A.device) for x in affine_maps(cpu_A,cpu_B,cpu_R,P,K_cpu)] if self.compensate else None
+            K=[x.to(A.device) for x in K_cpu]
+        else:
+            P,K=riccati(A,B,Q,R,Qf)
+            maps=None
         traces = []
         predicted_error = None
         rank = self.V.shape[1]
@@ -103,7 +142,12 @@ class Controller(nn.Module):
                 estimate = torch.zeros_like(features)
             else:
                 estimate = predicted_error + self.innovation[s](features)
-            offset = affine_offset(A, B, R, P, K, forecast, s) if self.compensate else torch.zeros_like(estimate)
+            if not self.compensate:
+                offset=torch.zeros_like(estimate)
+            elif maps is not None:
+                offset=apply_affine_map(forecast,maps[s])
+            else:
+                offset=affine_offset(A,B,R,P,K,forecast,s)
             u = (-estimate @ K[s].T - offset) * self.active[s]
             predicted_error = estimate @ A[s].T + u @ B[s].T + forecast[..., 0, :]
             traces.append((forecast, estimate, u, hidden))
@@ -120,7 +164,7 @@ class FixedLoopController(nn.Module):
     forecast-to-action map are shared across passes. Each application still
     uses its current token features and accumulated estimated error.
     """
-    def __init__(self, basis, dynamics, plan):
+    def __init__(self, basis, dynamics, plan, precompute_offsets=False):
         super().__init__()
         width, rank = basis.shape
         physical_ids = sorted({s.physical_id for s in plan})
@@ -128,6 +172,7 @@ class FixedLoopController(nn.Module):
         self.active = tuple(s.region == 'core' for s in plan)
         self.core_groups = tuple(dict.fromkeys(g for g, active in zip(self.groups, self.active) if active))
         self.horizon = sum(self.active)
+        self.precompute_offsets=precompute_offsets
         self.register_buffer('V', basis.float())
         self.register_buffer('A', dynamics.float())
         self.costs = Costs(rank)
@@ -149,12 +194,24 @@ class FixedLoopController(nn.Module):
             cycle = [self.core_groups[(i + j) % len(self.core_groups)] for j in range(self.horizon)]
             A = averages[cycle]
             B = -A
-            P, K = riccati(A, B, Q, R, Qf)
+            if self.precompute_offsets:
+                A,B,R_cpu=A.cpu(),B.cpu(),R.cpu()
+                P,K=riccati(A,B,Q.cpu(),R_cpu,Qf.cpu())
+                policies[group]=(A,B,R_cpu,P,K)
+                continue
+            else:
+                P,K=riccati(A,B,Q,R,Qf)
             policies[group] = (A, B, R, P, K)
         return averages, policies
 
     def rollout(self):
-        averages, policies = self.policies()
+        averages,policies=self.policies()
+        if self.precompute_offsets:
+            maps={g:affine_maps(a,b,r,p,k,first_only=True)[0].to(averages.device)
+                  for g,(a,b,r,p,k) in policies.items()}
+            first_gains={g:k[0].to(averages.device) for g,(_,_,_,_,k) in policies.items()}
+        else:
+            maps=None
         traces = []
         predicted_error = None
         rank = self.V.shape[1]
@@ -171,8 +228,9 @@ class FixedLoopController(nn.Module):
                 estimate = predicted_error + self.innovation[group](features)
             if self.active[s]:
                 A, B, R, P, K = policies[group]
-                offset = affine_offset(A, B, R, P, K, forecast, 0)
-                u = -estimate @ K[0].T - offset
+                offset = apply_affine_map(forecast,maps[group]) if maps is not None else affine_offset(A,B,R,P,K,forecast,0)
+                gain=first_gains[group] if maps is not None else K[0]
+                u = -estimate @ gain.T - offset
             else:
                 u = torch.zeros_like(estimate)
             predicted_error = (estimate - u) @ averages[group].T + forecast[..., 0, :]
