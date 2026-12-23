@@ -17,6 +17,17 @@ class ELSABridgeTests(unittest.TestCase):
         torch.testing.assert_close(magnitude, torch.tensor([[4., 3., 0., 0.]]))
         torch.testing.assert_close(weighted, torch.tensor([[0., 0., 2., 1.]]))
 
+    def test_batched_projection_matches_upstream_group_loop(self):
+        torch.manual_seed(11)
+        x = torch.randn(13, 16)
+        importance = torch.rand_like(x)
+        metric = importance * x.square()
+        reference = x.clone()
+        for start in range(0, x.shape[-1], 4):
+            indices = metric[:, start:start+4].topk(2, dim=1, largest=False).indices
+            reference.scatter_(1, start + indices, 0.)
+        torch.testing.assert_close(projection([x], .5, 2, 4, [importance])[0], reference)
+
     def test_shared_and_unshared_training(self):
         torch.manual_seed(7)
         shared = TinyLM(depth=3)

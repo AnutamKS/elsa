@@ -90,6 +90,12 @@ def _proj_impl_dense(
 
     if prune_n != 0 and prune_m != 0:
         # n:m semi-structured pruning (column-block based)
+        # Batched topk across complete groups avoids thousands of kernel launches.
+        if z_metric.ndim == 2 and z_metric.shape[1] % prune_m == 0:
+            groups = z_metric.reshape(z_metric.shape[0], -1, prune_m).float()
+            idxs = torch.topk(groups, k=min(prune_n, prune_m), dim=-1, largest=False).indices
+            mask = torch.zeros_like(groups, dtype=torch.bool).scatter_(-1, idxs, True)
+            return new_z.masked_fill(mask.reshape_as(new_z), 0)
         z_mask = torch.zeros_like(new_z, dtype=torch.bool, device=device)
         cols = z_metric.shape[1]
         for ii in range(0, cols, prune_m):

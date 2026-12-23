@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 from safetensors.torch import load_file
 from tokenizers import Tokenizer
 
@@ -118,6 +119,7 @@ class IFMHuginn(nn.Module):
         self.output.final_norm = RMSNorm(self.width, cfg['rmsnorm_eps'])
         self.output.output = nn.Linear(self.width, cfg['vocab_size'], bias=False)
         self.clones = nn.ModuleList()
+        self.checkpoint_blocks = False
 
     def stage_plan(self):
         return stage_plan(self.depth, 1, 2, 1)
@@ -180,7 +182,10 @@ class IFMHuginn(nn.Module):
             before = hidden
             if intervene is not None:
                 hidden = hidden + intervene(stage, hidden)
-            hidden = self.transition(stage, hidden)
+            if self.checkpoint_blocks and torch.is_grad_enabled():
+                hidden = checkpoint(self.transition, stage, hidden, use_reentrant=False)
+            else:
+                hidden = self.transition(stage, hidden)
             if capture is not None:
                 capture(stage, before, hidden, anchor)
         return self.output.output(self.output.final_norm(hidden)).float()

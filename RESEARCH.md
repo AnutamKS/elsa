@@ -68,3 +68,31 @@ Reproduce the observed experiments from the checkout (the pinned validation parq
 .venv/bin/python -m looped.evaluate --device cpu --depth 5 --seq-len 128 --sequences 32 --output runs/dense_wikitext2/validation-t5-cpu.json
 .venv/bin/python -m looped.evaluate --device mps --depth 5 --seq-len 512 --sequences 64 --output runs/dense_wikitext2/validation-t5-512-mps.json
 ```
+
+## Four-arm real-checkpoint launcher
+
+```sh
+./scripts/train_four.sh configs/smoke_ifm.yaml
+./scripts/train_four.sh configs/pilot_ifm.yaml
+```
+
+The launcher runs sequentially, uses a `tqdm` bar with current CE and device allocation for each training arm, and shows validation, teacher-cache and dynamics-calibration progress. Set `PYTHON_BIN` to override the local isolated Python. The pilot defaults to 50 steps per optimization phase, batch size 1, context 64, T=3, rank 8, 2:4 momentum projection of recurrent Linear weights only, constant ADMM rho and linear LR decay. The smoke config uses one step and two short validation sequences to test the actual path. For a longer run, use a different `output_dir`; completed variants with the same config are skipped.
+
+The four variants are `elsa_shared`, `elsa_unshared`, `lqr_loop`, and `lqr_all`. Both steering variants initialize from the same shared ELSA projection and add an equally sized recovery phase. The shared and unshared pruning phases use identical train chunks, steps and settings. The additional steering recovery phase means baseline-versus-steering comparisons currently include added training budget; a matched no-controller continued-ADMM recovery control is still needed for hypothesis testing. Validation uses the same fixed split and examples across variants. The pilot plots no claims from the one-step smoke.
+
+ADMM uses the upstream optimizer with batched complete-group top-k for the same objective-aware projection. A regression verifies the grouped selection against the original group loop. Each steering arm caches frozen dense stage states to disk, unloads dense weights by loading the sparse shared checkpoint, initializes the rank-r basis from training residual SVD and estimates per-stage reduced Jacobians using central finite differences with shared-token perturbations. Dynamics compose the recurrent exit norm and subsequent injection with the preceding block, keeping the teacher anchor fixed when estimating core transitions; coupling through the changed prelude anchor and cross-token Jacobians are approximations. The affine Riccati solver uses differentiable FP32 solves (explicit CPU transfer on MPS for small matrices), normalized SPD costs, causal stage-conditioned disturbance forecasts and error innovation. Alternating updates use dense primal W for the plant step and feasible Z for controller updates with fresh projected residual targets. The end uses the upstream final primal projection and refreshes dynamics before teacher-free validation. Final eligible tensors and the controller state are stored in `weights.pt`; JSONL training metrics and `summary.json` are written per arm.
+
+The launcher is an initial research pilot. Full optimizer-state resume, fixed-support recovery, independent held-out error-model diagnostics, matched-recovery ablations, sparse feedback-gain arms, official IFM parity and kernel acceleration are outstanding. The MPS memory limit records driver allocation at step boundaries. It does not measure total process plus GPU peak. The script will stop on detected non-finite loss, unsupported device or breached device-memory budget.
+
+### Observed four-arm MPS smoke
+
+The command `./scripts/train_four.sh configs/smoke_ifm.yaml` completed all four variants sequentially on the real checkpoint in FP32 (T=3, one 16-token training sequence, two 16-token validation sequences, one optimizer step per phase, rank 4). Each arm achieved 0.5 eligible-weight sparsity. The tiny validation sample and one update are only a wiring/feasibility test; values are not usable estimates of scientific pruning quality.
+
+| Variant | Initial PPL | Final PPL | Device GiB after training step | Total distinct plant parameters |
+|---|---:|---:|---:|---:|
+| elsa_shared | 165.42 | 8914.85 | 3.30 | 305,937,408 |
+| elsa_unshared | 165.42 | 4601.04 | 6.18 | 409,758,720 |
+| lqr_loop | 8914.85 | 2992.64 | 3.30 | 305,937,408 |
+| lqr_all | 8914.85 | 2987.74 | 3.30 | 305,937,408 |
+
+The real MPS shared step took 25.90 s and the unshared step 73.81 s, including initial ADMM projection and device initialization. These are observed smoke timings, not latency benchmarks. The steering arms used six and eight actuated stages, respectively, at T=3. Nine CPU unit tests passed, including the scalar affine-control sign, SPD/finite gradients, and batched projection parity with the original per-group loop.
