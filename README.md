@@ -135,3 +135,7 @@ If you find our work useful, please cite!
     url={https://openreview.net/forum?id=ek6dQSumYx}
 }
 ```
+
+## Looped transformer research
+
+See [RESEARCH.md](RESEARCH.md) for the portable fixed-depth adapter, matched toy baseline runner, pinned artifacts, observed tests and outstanding milestones.

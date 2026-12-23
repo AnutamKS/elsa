@@ -1,0 +1,15 @@
+model: tiny
+seed: 0
+device: auto
+depth: 3
+width: 16
+vocab: 32
+seq_len: 16
+batch_size: 2
+steps: 3
+lr: 0.0002
+rho: 0.01
+interval: 2
+projection_mode: momentum
+pruning_scope: core
+output_dir: runs/smoke_tiny

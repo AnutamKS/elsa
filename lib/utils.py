@@ -1,7 +1,8 @@
+from __future__ import annotations
+
 import torch
 import torch.nn as nn
 import logging
-from transformers import AutoModelForCausalLM
 import math
 from torch.distributed.tensor import DTensor, Replicate, distribute_tensor, Shard
 import torch.distributed as dist
@@ -9,8 +10,13 @@ from typing import Optional, List, Tuple, Literal, Union
 import enum
 from dataclasses import dataclass
 import numpy as np
-from torchao.optim.subclass_8bit import OptimState8bit
-from torchao.optim.subclass_4bit import OptimState4bit
+try:
+    from torchao.optim.subclass_8bit import OptimState8bit
+    from torchao.optim.subclass_4bit import OptimState4bit
+except ModuleNotFoundError as exc:
+    if exc.name != "torchao":
+        raise
+    OptimState8bit = OptimState4bit = ()
 
 def _to_np_f32(x: torch.Tensor) -> np.ndarray:
     if x.dtype == torch.bfloat16:
@@ -30,6 +36,8 @@ def get_llm(
     Returns:
         model: AutoModelForCausalLM, the model loaded from huggingface hub.
     """
+    from transformers import AutoModelForCausalLM
+
     model = AutoModelForCausalLM.from_pretrained(
         model_name, 
         low_cpu_mem_usage=True,
@@ -75,7 +83,7 @@ def _proj_impl_dense(
         elif isinstance(a,OptimState4bit):
             a = a.dequantize()
         
-            z_metric = a * (weight**2)
+        z_metric = a * (weight**2)
     else:
         # Standard projection: metric is |x|
         z_metric = weight.abs()

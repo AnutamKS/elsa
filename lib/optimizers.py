@@ -7,7 +7,6 @@ import math
 # Import base optimizers
 from torch.optim import Adam, AdamW, SGD
 from torch.optim.optimizer import _get_scalar_dtype, _device_dtype_check_for_fused
-from torchao.optim import Adam8bit,Adam4bit
 from .utils import FP8Config, FP8State, ScalingType
 
 def _is_dtensor(x): 
@@ -25,6 +24,10 @@ def get_admm_optimizer(base_optimizer_cls):
     base_optimizer_cls = base_optimizer_cls.lower()
     if base_optimizer_cls not in ['adam', 'adamw', 'adam8bit', 'adam4bit', 'sgd']:
         raise ValueError("base_optimizer_cls must be one of 'adam', 'adamw', 'adam8bit', 'adam4bit', or 'sgd'.")
+    quantized_optimizers = ()
+    if base_optimizer_cls in ("adam8bit", "adam4bit"):
+        from torchao.optim import Adam8bit, Adam4bit
+        quantized_optimizers = (Adam4bit, Adam8bit)
     if base_optimizer_cls == 'adam':
         base_optimizer_cls = Adam
     elif base_optimizer_cls == 'adamw':
@@ -155,7 +158,7 @@ def get_admm_optimizer(base_optimizer_cls):
                         st["max_exp_avg_sq"] = torch.zeros_like(
                             p, memory_format=torch.preserve_format
                         )
-                elif isinstance(self, (Adam4bit, Adam8bit)):
+                elif isinstance(self, quantized_optimizers):
                     st["step"] = torch.tensor(0.0)
                     st["exp_avg"] = self._new_buffer(p, True)
                     st["exp_avg_sq"] = self._new_buffer(p, False)
