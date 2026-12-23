@@ -46,3 +46,25 @@ The shared model has 9,696 distinct parameters; the unshared has 18,336. These r
 ## Pending milestones
 
 Complete upstream IFM parity on CUDA, check CPU/MPS operator capabilities and a real backward pass, then measured three-arm real-checkpoint training with pinned train/validation/test data. Full checkpoint/resume, actual fixed-mask recovery, teacher cache, dynamics and LQR/observer, sparse gains, matched PGD arms, real export and packed CUDA timing are subsequent milestones. The current runner intentionally accepts the three baseline IDs and synthetic model only while the real adapter parity and resource checks remain pending.
+
+## Dense checkpoint perplexity pilot
+
+Evaluated the unpruned checkpoint on the pinned Salesforce WikiText-2 raw validation split (`b08601e04326c79dfdd32d625aee71d232d685c3`, validation parquet SHA-256 `204929b7ff9d6184953f867dedb860e40aa69c078fc1e54b3baaa8fb28511c4c`). The local evaluator joins raw text rows with two newlines, tokenizes with the release tokenizer without special tokens, and scores the first contiguous, non-overlapping full chunks with independent recurrent initial states (example IDs 0 through N-1, seed 42). Cross-entropy excludes the first token of each chunk and perplexity is exponentiated token-weighted mean NLL. Training and test splits were unused. This is a provisional portable-adapter baseline; independent native xLLM parity remains pending.
+
+| Device | Loops | Context | Predicted tokens | Mean NLL | PPL |
+|---|---:|---:|---:|---:|---:|
+| MPS | 3 | 128 | 4,064 | 4.033354 | 56.4499 |
+| MPS | 5 | 128 | 4,064 | 3.989716 | 54.0395 |
+| CPU | 5 | 128 | 4,064 | 3.989672 | 54.0371 |
+| MPS | 5 | 512 | 32,704 | 3.474619 | 32.2855 |
+
+At context 128, the five-loop MPS evaluation took 1.72 seconds, and CPU PPL agreed within 0.0024. At context 512 the larger subset took 8.04 seconds. The 512-context run also changes the subset size and cannot isolate the context-length effect. Results are saved as JSON under `runs/dense_wikitext2/`.
+
+Reproduce the observed experiments from the checkout (the pinned validation parquet is at `artifacts/wikitext2/validation.parquet`):
+
+```sh
+.venv/bin/python -m looped.evaluate --device mps --depth 5 --seq-len 128 --sequences 32 --output runs/dense_wikitext2/validation-t5-mps.json
+.venv/bin/python -m looped.evaluate --device mps --depth 3 --seq-len 128 --sequences 32 --output runs/dense_wikitext2/validation-t3-mps.json
+.venv/bin/python -m looped.evaluate --device cpu --depth 5 --seq-len 128 --sequences 32 --output runs/dense_wikitext2/validation-t5-cpu.json
+.venv/bin/python -m looped.evaluate --device mps --depth 5 --seq-len 512 --sequences 64 --output runs/dense_wikitext2/validation-t5-512-mps.json
+```
