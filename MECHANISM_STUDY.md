@@ -2,6 +2,20 @@
 
 The priority is to compare LQR with directly optimized activation interventions and to isolate mask/weight recovery. The original five pilot runs are retained in `runs/pilot_ifm`. All matched recovery arms load the same shared ELSA checkpoint (51,904,512 eligible recurrent weights, 50% 2:4 sparsity), start at NLL 4.6315958386, and receive 50 additional updates on the same train chunks, seed 42, T=3, context 64 and 2,016 validation predictions. The original dense-initialized shared and unshared baselines received 50 updates; their recovery results should not be compared to 100-update arms without accounting for that budget. `runs/mechanism/source_audit.json` records the source checkpoint digest and initial NLL check.
 
+## Unified launcher
+
+From the ELSA checkout:
+
+```sh
+./scripts/run_studies.sh help
+./scripts/run_studies.sh shared-to-unshared
+./scripts/run_studies.sh budget
+./scripts/run_studies.sh ablations
+./scripts/run_studies.sh report
+```
+
+`run_studies.sh` also supports `priority`, `adapters`, `diagnostics`, `verify`, `depth`, `pgd`, `sweeps`, `seeds`, `arm NAME [FLAGS]`, and `all`. The `all` command runs all prepared phases, including long sweeps. It does not run the separate multi-seed command. The unified launcher was checked with `help`, `priority` (all seven previously completed jobs skipped), and `report` (figures regenerated). Training commands retain the existing tqdm bars, JSONL logs and checkpoint outputs.
+
 ## Launch the priority experiment
 
 ```sh

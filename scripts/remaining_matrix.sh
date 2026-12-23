@@ -19,7 +19,7 @@ case "$phase" in
     diag masks
     ;;
   2)
-    ./scripts/mechanism_study.sh "$config"
+    ./scripts/mechanism_study.sh "$config" "$source_root"
     for arm in adapter_shared_full adapter_loop_full; do study --arm "$arm"; done
     ;;
   3)
