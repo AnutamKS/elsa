@@ -110,3 +110,7 @@ This arm shares one controller per physical recurrent block across all passes. I
 The arm shares the ELSA initialization, training data, optimizer, rank, recovery step count and loop-only scope with `lqr_loop`. It has fewer controller parameters by design and is intended as a diagnostic of iteration-specific policy flexibility. The existing `train_four.sh` keeps its original four-arm order; the new arm can be launched separately without retraining the completed runs.
 
 Observed result on MPS with the existing 50-step pilot config: `lqr_loop_fixed` started at PPL 102.6778 and finished at PPL 84.4473 (NLL 4.436128; 2,016 predicted validation tokens), retaining 50% eligible recurrent-weight sparsity and using 14,504 trainable controller parameters. Wall time was 130.13 seconds. The existing stage-specific loop controller finished at PPL 82.4085 (NLL 4.411689), and the all-layer policy at PPL 85.7064. Fixed-loop control recovered approximately 71.1% of the dense-to-shared NLL degradation compared with 79.9% for stage-specific loop control. These are matched recovery-budget, single-seed results on the same small validation sample. The fixed-horizon terminal approximation and differing controller capacity should be considered when interpreting the gap. The matched extra-step no-controller control is still pending.
+
+## Mechanism experiments
+
+See [MECHANISM_STUDY.md](MECHANISM_STUDY.md) for the matched same-checkpoint recovery study, controller-disabled evaluation, activation diagnostics, observed findings, and sequential remaining-matrix launchers.

@@ -17,11 +17,11 @@ DATASET_REVISION = 'b08601e04326c79dfdd32d625aee71d232d685c3'
 VALIDATION_SHA256 = '204929b7ff9d6184953f867dedb860e40aa69c078fc1e54b3baaa8fb28511c4c'
 
 
-def load_chunks(path, tokenizer, seq_len, sequences):
+def load_chunks(path, tokenizer, seq_len, sequences, *, expected_sha256=VALIDATION_SHA256):
     if seq_len < 2 or sequences < 1:
         raise ValueError('Need at least one sequence with two or more tokens')
     path = Path(path)
-    if hashlib.sha256(path.read_bytes()).hexdigest() != VALIDATION_SHA256:
+    if hashlib.sha256(path.read_bytes()).hexdigest() != expected_sha256:
         raise ValueError('WikiText-2 validation parquet differs from the pinned file')
     texts = pq.read_table(path, columns=['text'])['text'].to_pylist()
     tokens = tokenizer.encode('\n\n'.join(texts), add_special_tokens=False).ids

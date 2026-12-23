@@ -49,3 +49,33 @@ class FixedControllerTests(unittest.TestCase):
         torch.testing.assert_close(isolated_action(plan[3]), isolated_action(plan[5]))
         self.assertEqual(isolated_action(plan[0]).count_nonzero().item(), 0)
         self.assertEqual(isolated_action(plan[-1]).count_nonzero().item(), 0)
+
+
+class SparseControllerTests(unittest.TestCase):
+    def test_conditional_offset_matches_dense_when_H_is_K(self):
+        from looped.sparse_control import conditional_values, conditional_offset
+        torch.manual_seed(42)
+        A=torch.randn(3,4,4)*.25
+        B=-A
+        Q=R=Qf=torch.eye(4)
+        P,K=riccati(A,B,Q,R,Qf)
+        H=torch.stack(K)
+        P_fixed=conditional_values(A,B,Q,R,Qf,H)
+        torch.testing.assert_close(torch.stack(P),torch.stack(P_fixed))
+        d=torch.randn(2,5,3,4)
+        torch.testing.assert_close(affine_offset(A,B,R,P,K,d,0),conditional_offset(A,B,R,P_fixed,H,d,0))
+
+    def test_sparse_feedback_feasible_and_gradient(self):
+        from looped.sparse_control import SparseController
+        from looped.masks import feasible_24
+        from looped.model_adapter import stage_plan
+        plan=stage_plan(2,1,2,1)
+        A=torch.randn(len(plan),4,4)*.2
+        policy=SparseController(torch.eye(4),A,[s.region=='core' for s in plan],mu=.1)
+        assert feasible_24(policy.H)
+        with torch.no_grad(): policy.forecast[1].bias.fill_(.1)
+        act,_=policy.rollout()
+        loss=act(plan[0],torch.ones(1,2,4)).square().sum()+act(plan[1],torch.ones(1,2,4)).square().sum()+policy.consistency()
+        loss.backward()
+        self.assertTrue(torch.isfinite(policy.H.grad).all())
+        self.assertTrue(policy.H.grad.abs().sum()>0)
