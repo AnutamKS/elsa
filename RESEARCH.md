@@ -96,3 +96,17 @@ The command `./scripts/train_four.sh configs/smoke_ifm.yaml` completed all four 
 | lqr_all | 8914.85 | 2987.74 | 3.30 | 305,937,408 |
 
 The real MPS shared step took 25.90 s and the unshared step 73.81 s, including initial ADMM projection and device initialization. These are observed smoke timings, not latency benchmarks. The steering arms used six and eight actuated stages, respectively, at T=3. Nine CPU unit tests passed, including the scalar affine-control sign, SPD/finite gradients, and batched projection parity with the original per-group loop.
+
+## Fixed across loops controller ablation
+
+Run the new arm alone from the existing shared ELSA checkpoint and teacher cache, using exactly the existing pilot settings:
+
+```sh
+.venv/bin/python -m looped.fit_ifm --config configs/pilot_ifm.yaml --variant lqr_loop_fixed
+```
+
+This arm shares one controller per physical recurrent block across all passes. It averages the projected dynamics across applications of each block and uses a fixed periodic planning horizon equal to the number of recurrent stages. The gain, affine disturbance-to-offset map, forecast head and error-innovation head are identical across passes of that block. The correction still depends on causal current hidden features and estimated error. Prelude and coda are unactuated. Forecast supervision is restricted to the intersection of the fixed planning horizon with the actual remaining stages; the periodic policy extrapolates beyond the final stage at late passes. This is a deliberately pass-invariant policy approximation, including a changed treatment of the terminal boundary relative to the original stage-specific finite-horizon controller.
+
+The arm shares the ELSA initialization, training data, optimizer, rank, recovery step count and loop-only scope with `lqr_loop`. It has fewer controller parameters by design and is intended as a diagnostic of iteration-specific policy flexibility. The existing `train_four.sh` keeps its original four-arm order; the new arm can be launched separately without retraining the completed runs.
+
+Observed result on MPS with the existing 50-step pilot config: `lqr_loop_fixed` started at PPL 102.6778 and finished at PPL 84.4473 (NLL 4.436128; 2,016 predicted validation tokens), retaining 50% eligible recurrent-weight sparsity and using 14,504 trainable controller parameters. Wall time was 130.13 seconds. The existing stage-specific loop controller finished at PPL 82.4085 (NLL 4.411689), and the all-layer policy at PPL 85.7064. Fixed-loop control recovered approximately 71.1% of the dense-to-shared NLL degradation compared with 79.9% for stage-specific loop control. These are matched recovery-budget, single-seed results on the same small validation sample. The fixed-horizon terminal approximation and differing controller capacity should be considered when interpreting the gap. The matched extra-step no-controller control is still pending.

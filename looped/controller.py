@@ -89,3 +89,73 @@ class Controller(nn.Module):
             return (u @ self.V.T).to(hidden.dtype)
 
         return intervene, traces
+
+
+class FixedLoopController(nn.Module):
+    """Pass-invariant policy per physical block, with a fixed periodic planning horizon.
+
+    Averages calibration dynamics across applications of each recurrent block.
+    Forecast and innovation parameters, planning dynamics, gain and affine
+    forecast-to-action map are shared across passes. Each application still
+    uses its current token features and accumulated estimated error.
+    """
+    def __init__(self, basis, dynamics, plan):
+        super().__init__()
+        width, rank = basis.shape
+        physical_ids = sorted({s.physical_id for s in plan})
+        self.groups = tuple(physical_ids.index(s.physical_id) for s in plan)
+        self.active = tuple(s.region == 'core' for s in plan)
+        self.core_groups = tuple(dict.fromkeys(g for g, active in zip(self.groups, self.active) if active))
+        self.horizon = sum(self.active)
+        self.register_buffer('V', basis.float())
+        self.register_buffer('A', dynamics.float())
+        self.costs = Costs(rank)
+        self.features = nn.Linear(width, rank)
+        self.forecast = nn.ModuleList(nn.Linear(rank, self.horizon * rank) for _ in physical_ids)
+        self.innovation = nn.ModuleList(nn.Linear(rank, rank) for _ in physical_ids)
+        for head in (*self.forecast, *self.innovation):
+            nn.init.zeros_(head.weight)
+            nn.init.zeros_(head.bias)
+        self.to(basis.device)
+
+    def policies(self):
+        """Synthesize the same finite-horizon policy for every use of a block."""
+        averages = torch.stack([self.A[[i for i, group in enumerate(self.groups) if group == g]].mean(0)
+                                for g in range(len(self.forecast))])
+        Q, R, Qf = self.costs()
+        policies = {}
+        for i, group in enumerate(self.core_groups):
+            cycle = [self.core_groups[(i + j) % len(self.core_groups)] for j in range(self.horizon)]
+            A = averages[cycle]
+            B = -A
+            P, K = riccati(A, B, Q, R, Qf)
+            policies[group] = (A, B, R, P, K)
+        return averages, policies
+
+    def rollout(self):
+        averages, policies = self.policies()
+        traces = []
+        predicted_error = None
+        rank = self.V.shape[1]
+
+        def intervene(stage, hidden):
+            nonlocal predicted_error
+            s = stage.index
+            group = self.groups[s]
+            features = self.features(hidden.float())
+            forecast = self.forecast[group](features).reshape(*features.shape[:-1], self.horizon, rank)
+            if predicted_error is None:
+                estimate = torch.zeros_like(features)
+            else:
+                estimate = predicted_error + self.innovation[group](features)
+            if self.active[s]:
+                A, B, R, P, K = policies[group]
+                offset = affine_offset(A, B, R, P, K, forecast, 0)
+                u = -estimate @ K[0].T - offset
+            else:
+                u = torch.zeros_like(estimate)
+            predicted_error = (estimate - u) @ averages[group].T + forecast[..., 0, :]
+            traces.append((forecast, estimate, u, hidden))
+            return (u @ self.V.T).to(hidden.dtype)
+
+        return intervene, traces

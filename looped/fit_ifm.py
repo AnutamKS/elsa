@@ -12,14 +12,14 @@ from tqdm.auto import tqdm
 import yaml
 
 from looped.adapters.ifm_huginn import REVISION, load_ifm
-from looped.controller import Controller
+from looped.controller import Controller, FixedLoopController
 from looped.elsa_bridge import make_optimizer
 from looped.evaluate import DATASET_REVISION, load_chunks
 from looped.losses import next_token_nll
 from looped.masks import feasible_24
 from looped.model_adapter import active_stages, eligible_weights, resolve_device
 
-VARIANTS = ('elsa_shared', 'elsa_unshared', 'lqr_loop', 'lqr_all')
+VARIANTS = ('elsa_shared', 'elsa_unshared', 'lqr_loop', 'lqr_all', 'lqr_loop_fixed')
 TRAIN_SHA256 = 'e83889baabc497075506f91975be5fac0d45c5290b6b20582c8cd1e853d0c9f7'
 
 
@@ -173,7 +173,8 @@ def controller_loss(model, controller, batch, record, targets, index, config):
     nll, n = next_token_nll(logits, batch)
     forecast_error, estimate_error, effort = [], [], []
     for s, (forecast, estimate, u, hidden) in enumerate(traces):
-        forecast_error.append((forecast - targets[..., s:, :]).square().mean())
+        valid_horizon = min(forecast.shape[-2], targets.shape[-2] - s)
+        forecast_error.append((forecast[..., :valid_horizon, :] - targets[..., s:s + valid_horizon, :]).square().mean())
         estimate_error.append((estimate - ((record['states'][s] - hidden.detach()) @ controller.V)).square().mean())
         effort.append(u.square().mean())
     d, e, u = (torch.stack(x).mean() for x in (forecast_error, estimate_error, effort))
@@ -199,7 +200,7 @@ def run(config, variant):
     log = out / 'metrics.jsonl'
     log.write_text('')
     model, tokenizer = load_ifm(config['artifact'], depth=config['depth'], device=device)
-    # Use identical train chunks in all four arms. The steering arms add a
+    # Use identical train chunks across all arms. The steering arms add a
     # recovery phase initialized from the completed shared ELSA checkpoint.
     train = train_chunks(config['train_data'], tokenizer, config['seq_len'], config['steps'])
     val = load_chunks(config['validation_data'], tokenizer, config['seq_len'], config['validation_sequences'])
@@ -227,8 +228,11 @@ def run(config, variant):
     schedule = torch.optim.lr_scheduler.LambdaLR(opt, lambda step: max(0., 1 - step / config['steps']))
     if steering:
         basis, dynamics, energy = calibrate(model, config, cache, device)
-        active = set(active_stages(model.stage_plan(), 'loop' if variant == 'lqr_loop' else 'all'))
-        controller = Controller(basis, dynamics, [s.index in active for s in model.stage_plan()])
+        active = set(active_stages(model.stage_plan(), 'all' if variant == 'lqr_all' else 'loop'))
+        if variant == 'lqr_loop_fixed':
+            controller = FixedLoopController(basis, dynamics, model.stage_plan())
+        else:
+            controller = Controller(basis, dynamics, [s.index in active for s in model.stage_plan()])
         control_opt = torch.optim.Adam(controller.parameters(), lr=config['controller_lr'])
         print(f'Basis energy on calibration: {energy:.4f}; active stages: {sorted(active)}')
     bar = tqdm(range(config['steps']), desc=variant, unit='step')
@@ -300,7 +304,8 @@ def run(config, variant):
     summary = {'variant': variant, 'initial': initial, 'final': final, 'sparsity': zeros / count,
                'eligible_weights': count, 'distinct_parameters': sum(p.numel() for p in model.parameters()),
                'seconds': time.perf_counter() - start, 'model_revision': REVISION, 'dataset_revision': DATASET_REVISION,
-               'upstream_parity': 'pending CUDA', 'steering_recovery_extra_steps': config['steps'] if steering else 0}
+               'upstream_parity': 'pending CUDA', 'steering_recovery_extra_steps': config['steps'] if steering else 0,
+               'controller_parameters': sum(p.numel() for p in controller.parameters()) if controller is not None else 0}
     (out / 'summary.json').write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
 
