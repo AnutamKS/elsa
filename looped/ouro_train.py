@@ -22,7 +22,9 @@ RECOVERY=('pgd_shared_init','pgd_unshared_init','pgd_adapter_shared','pgd_fixed_
 
 def require_feasibility(config):
     gate=Path(config.get('dense_gate','runs/ouro_smoke/summary.json'))
-    if not gate.exists():raise RuntimeError('Run the real dense Ouro feasibility smoke first')
+    if not gate.exists():
+        model=config.get('model_type','ouro')
+        raise RuntimeError(f'Dense feasibility report missing: {gate}. Run ./scripts/run_{model}.sh dense-smoke first.')
     result=json.loads(gate.read_text())
     if (result['status']!='passed' or not result['native_logit_parity'] or not result['full_core_backward_finite']
         or result['revision']!=model_revision(config) or result['depth']!=config['depth'] or result['dtype']!=config['dtype'] or result['device']!=str(resolve_device(config['device']))):

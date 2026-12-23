@@ -29,20 +29,34 @@ def main():
         model.to(device);batch=batch.to(device)
         with torch.no_grad():
             output=model(batch)
-            # The MPS adapter explicitly expands KV heads for SDPA. Cross-device
-            # BF16 parity is a tolerance check against the official CPU path.
-            torch.testing.assert_close(output.cpu(),reference,atol=.10,rtol=.05)
-            torch.testing.assert_close(output,model(batch,intervene=lambda s,h:torch.zeros_like(h)))
+            # Require exact parity with the official model on the execution
+            # backend. BF16 CPU/MPS drift is a separate diagnostic because
+            # even the official model differs across these devices.
+            native_device=model.native_logits(batch)
+            torch.testing.assert_close(output,native_device,atol=0,rtol=0)
+            torch.testing.assert_close(output,model(batch,intervene=lambda s,h:torch.zeros_like(h)),atol=0,rtol=0)
+            cross=(native_device.cpu()-reference).abs()
+            cpu_nll,cpu_count=next_token_nll(reference,chunks[:1])
+            device_nll,_=next_token_nll(native_device.cpu(),chunks[:1])
+            cross_metrics={'max_cross_device_difference':float(cross.max()),
+                           'mean_cross_device_difference':float(cross.mean()),
+                           'cross_device_rmse':float(cross.square().mean().sqrt()),
+                           'cross_device_top1_agreement':float((native_device.cpu().argmax(-1)==reference.argmax(-1)).float().mean()),
+                           'cross_device_nll_difference':float((device_nll-cpu_nll)/cpu_count)}
             nll,count=0.,0
             for row in chunks:
-                tokens=row[None].to(device);loss,n=next_token_nll(model(tokens),tokens);nll+=float(loss);count+=int(n)
+                tokens=row[None].to(device)
+                logits=model(tokens)
+                torch.testing.assert_close(logits,model.native_logits(tokens),atol=0,rtol=0)
+                loss,n=next_token_nll(logits,tokens);nll+=float(loss);count+=int(n)
         selected=eligible_weights(model,model.enumerate_physical_layers());model.checkpoint_blocks=True
         for parameter in selected.values():parameter.requires_grad_(True)
         loss,n=next_token_nll(model(batch),batch);(loss/n).backward();synchronize(device)
         finite=all(p.grad is not None and bool(torch.isfinite(p.grad).all()) for p in selected.values())
         if not finite:raise RuntimeError('ARLoop finite gradient check failed')
         result={'checkpoint':'osunlp/ARLoop-0.6B','revision':REVISION,'status':'passed','device':str(device),'dtype':'bfloat16','depth':model.depth,
-                'native_logit_parity':True,'native_reference_device':'cpu','max_cross_device_difference':float((output.cpu()-reference).abs().max()),
+                'native_logit_parity':True,'native_reference_device':str(device),'max_same_device_logit_difference':float((output-native_device).abs().max()),
+                **cross_metrics,
                 'full_core_backward_finite':True,'parameters':sum(p.numel() for p in model.parameters()),'eligible_weights':sum(p.numel() for p in selected.values()),
                 'logical_stages':len(model.stage_plan()),'steering_scopes_identical':active_stages(model.stage_plan(),'loop')==active_stages(model.stage_plan(),'all'),
                 'nll':nll/count,'perplexity':math.exp(nll/count),'predicted_tokens':count,'sequence_length':args.seq_len,

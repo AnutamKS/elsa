@@ -65,3 +65,7 @@ At BF16 the estimated full-core PGD unshared plant (three copies of ~488M eligib
 ```
 
 Outputs are isolated in `runs/arloop_*`. No 50-step runs, unsupported cache/generation tests, or CUDA sparse benchmarks have been launched. All prior IFM checkpoints/configs/metrics remain preserved.
+
+### ARLoop real-model feasibility update
+
+The downloaded ARLoop shards verified against the pinned digests. The initial cross-device all-element assertion was too strict for BF16 CPU/MPS drift. Actual adapter logits match the official model **exactly on MPS** across the four validation sequences, and exactly on CPU for the reference sequence. Same-device maximum difference is zero; the reference CPU/MPS sequence had mean absolute logit drift 0.02610, max 0.21875, identical top-token predictions and NLL difference 0.001927. The corrected dense gate enforces same-device native parity and records cross-device metrics separately. T=3, context 16, 60 predicted tokens gave NLL 3.61775, PPL 37.25363, finite checkpointed core gradients, 3.146 GiB peak sampled MPS driver allocation. Total parameters 583,138,944; eligible recurrent weights 488,374,272. The subsequent one-step full-core shared/unshared PGD and no-control/dense/sparse-controller recovery smokes all completed with 50% eligible sparsity. The unshared peak sampled driver allocation was 14.126 GiB and live allocation 13.425 GiB. Results are in `runs/arloop_smoke` and `runs/arloop_optimizer_smoke`. The 50-step pilot is ready and has not been started.
