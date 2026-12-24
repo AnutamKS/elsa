@@ -9,7 +9,9 @@ assume a single GPU. Change CUDA_VISIBLE_DEVICES to select another GPU.
 
 1. Get the branch and build the environment
 
-git clone -b research/looped-control https://github.com/LOG-postech/elsa.git looped-elsa
+Copy arloop-blackwell.bundle to the Linux machine, then run from its directory.
+
+git clone -b research/looped-control ./arloop-blackwell.bundle looped-elsa
 cd looped-elsa
 git rev-parse HEAD
 nvidia-smi
