@@ -26,13 +26,14 @@ from looped.pgd import MasterPGD
 
 DIRECT = ('actadd_shared', 'actadd_loop', 'adapter_shared', 'adapter_loop',
           'adapter_shared_full', 'adapter_loop_full')
-LQR = ('lqr_controller_only', 'lqr_fixed_mask', 'lqr_joint', 'lqr_fixed_costs',
+LQR = ('lqr_projected_k', 'lqr_controller_only', 'lqr_fixed_mask', 'lqr_joint', 'lqr_fixed_costs',
        'lqr_no_disturbance', 'lqr_static_residuals', 'lqr_fixed_dynamics',
        'lqr_diagonal_costs', 'lqr_loop_costs', 'lqr_identity_costs', 'lqr_perp')
 PGD = ('pgd_shared_init', 'pgd_unshared_init', 'pgd_plant', 'pgd_dense',
        'pgd_fixed_loop', 'pgd_adapter_shared', 'pgd_projected_k', 'pgd_sparse_h',
        'pgd_sparse_consistent')
-ARMS = ('elsa_recovery', 'shared_to_unshared', 'elsa_shared_budget', 'elsa_unshared_budget', *DIRECT, *LQR, *PGD)
+FROM_DENSE = ('elsa_from_dense', 'lqr_from_dense')
+ARMS = (*FROM_DENSE, 'elsa_recovery', 'shared_to_unshared', 'elsa_shared_budget', 'elsa_unshared_budget', *DIRECT, *LQR, *PGD)
 
 
 @contextmanager
@@ -83,6 +84,14 @@ def objective(model, intervention, batch, index, config, record=None, target=Non
 
 
 @torch.no_grad()
+def check_unstructured(selected, sparsity):
+    for name, weight in selected.items():
+        zeros = weight.numel() - int(weight.count_nonzero())
+        if abs(zeros - int(weight.numel() * sparsity)) > weight.numel() * 1e-4:
+            raise RuntimeError(f'{name}: unexpected zero count {zeros}/{weight.numel()}')
+
+
+@torch.no_grad()
 def residual_stats(opt, selected, previous):
     primal, dual, count = 0., 0., 0
     for name, p in selected.items():
@@ -127,9 +136,9 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
     pgd = arm in PGD
     pattern = config.get("pattern", "2:4")
     sparsity = config.get("sparsity", .5)
-    if pattern != "2:4" and not arm.endswith("_budget"):
+    if pattern != "2:4" and arm not in FROM_DENSE and not arm.endswith("_budget"):
         raise ValueError("Unstructured sweep currently supports dense-initialized ELSA budget arms")
-    learning_lqr = arm in LQR or (pgd and arm not in ('pgd_plant','pgd_shared_init','pgd_unshared_init','pgd_adapter_shared'))
+    learning_lqr = arm == 'lqr_from_dense' or arm in LQR or (pgd and arm not in ('pgd_plant','pgd_shared_init','pgd_unshared_init','pgd_adapter_shared'))
     direct = arm in DIRECT or arm=='pgd_adapter_shared'
     controller_only = arm == 'lqr_controller_only'
     fixed_mask = arm == 'lqr_fixed_mask'
@@ -153,7 +162,7 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
             if not marker.exists() or any(json.loads(marker.read_text()).get(k) != config[k] for k in cache_fields):
                 teacher_cache(config, train, model, device, cache)
                 marker.write_text(json.dumps(config))
-    if not budget and arm not in ('pgd_shared_init','pgd_unshared_init'):
+    if not budget and arm not in FROM_DENSE and arm not in ('pgd_shared_init','pgd_unshared_init'):
         if not shared_checkpoint.exists():
             raise FileNotFoundError(shared_checkpoint)
         source_config = json.loads((shared_checkpoint.parent / 'config.json').read_text())
@@ -182,15 +191,36 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
     else:
         initial=clone_initial
     intervention = None
+    phase_steps = config['steps']
+    if arm in FROM_DENSE:
+        if phase_steps % 2 or phase_steps < 2 or pattern not in ('2:4', 'unstructured'):
+            raise ValueError('Matched dense runs require two equal phases')
+        phase_steps //= 2
     if learning_lqr or direct:
-        basis, dynamics, energy = calibrate(model, config, cache, device)
+        if arm == 'lqr_from_dense':
+            # Dense teacher and student coincide. Measure pruning residuals on
+            # a temporary projection, then restore dense weights before step 0.
+            from looped.ouro_projection import elsa_fast_projection
+            with torch.no_grad():
+                original = [p.detach().cpu().clone() for p in selected.values()]
+                try:
+                    for p in selected.values():
+                        n, m = (2, 4) if pattern == '2:4' else (0, 0)
+                        p.copy_(elsa_fast_projection([p], sparsity, n, m)[0])
+                    basis, dynamics, energy = calibrate(model, config, cache, device)
+                finally:
+                    for p, value in zip(selected.values(), original):
+                        p.copy_(value)
+                    del original
+        else:
+            basis, dynamics, energy = calibrate(model, config, cache, device)
         if learning_lqr:
             active = set(active_stages(model.stage_plan(), 'loop'))
             if arm=='pgd_fixed_loop':
                 intervention=FixedLoopController(basis,dynamics,model.stage_plan(),precompute_offsets=config.get('precompute_offsets',False))
-            elif arm in ('pgd_projected_k','pgd_sparse_h','pgd_sparse_consistent'):
+            elif arm in ('lqr_projected_k','pgd_projected_k','pgd_sparse_h','pgd_sparse_consistent'):
                 intervention = SparseController(basis,dynamics,[s.index in active for s in model.stage_plan()],
-                                                mode='ste' if arm=='pgd_projected_k' else 'independent',
+                                                mode='ste' if arm in ('pgd_projected_k','lqr_projected_k') else 'independent',
                                                 mu=config.get('mu',.1) if arm=='pgd_sparse_consistent' else 0.,precompute_offsets=config.get('precompute_offsets',False))
             else:
                 intervention = Controller(basis, dynamics, [s.index in active for s in model.stage_plan()],
@@ -209,7 +239,7 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
     admm = not (controller_only or fixed_mask or pgd)
     if admm:
         opt, selected = make_optimizer(model, lr=config['lr'], rho=config['rho'], interval=config['admm_interval'],
-                                       steps=config['steps'], projection_mode=config['projection_mode'], sparsity=sparsity, pattern=pattern)
+                                       steps=phase_steps, projection_mode=config['projection_mode'], sparsity=sparsity, pattern=pattern)
     elif fixed_mask or pgd:
         set_plant_trainability(model, selected, True)
         if pgd:
@@ -219,7 +249,7 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
     else:
         set_plant_trainability(model, selected, False)
         opt = None
-    schedule = torch.optim.lr_scheduler.LambdaLR(opt, lambda step: max(0., 1-step/config['steps'])) if opt else None
+    schedule = torch.optim.lr_scheduler.LambdaLR(opt, lambda step: max(0., 1-step/phase_steps)) if opt else None
     static_targets = {}
     if arm == 'lqr_static_residuals':
         for i in tqdm(range(config['steps']), desc='Static residuals'):
@@ -228,6 +258,22 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
     start = time.perf_counter()
     bar = tqdm(range(config['steps']), desc=arm, unit='step')
     for i in bar:
+        phase_step = i % phase_steps
+        if i == phase_steps:
+            opt.final_projection()
+            del schedule, opt
+            if pattern == 'unstructured':
+                check_unstructured(selected, sparsity)
+            elif not all(feasible_24(p) for p in selected.values()):
+                raise RuntimeError('Invalid midpoint projection')
+            save_weights(out / 'midpoint.pt', selected, intervention)
+            opt, selected = make_optimizer(model, lr=config['lr'], rho=config['rho'],
+                interval=config['admm_interval'], steps=phase_steps,
+                projection_mode=config['projection_mode'], sparsity=sparsity, pattern=pattern)
+            schedule = torch.optim.lr_scheduler.LambdaLR(opt, lambda step: max(0., 1-step/phase_steps))
+            if intervention is not None:
+                control_opt.state.clear()
+            print(f'Restarted optimizers after {i} updates', flush=True)
         batch = train[i:i+1].to(device)
         record = cache_record(cache, i, device) if learning_lqr else None
         phase = {}
@@ -236,7 +282,7 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
             set_controller_trainability(intervention, False, fixed_costs)
             opt.zero_grad(set_to_none=True)
             if learning_lqr:
-                with projected(opt, selected, initialized=admm and i > 0):
+                with projected(opt, selected, initialized=admm and phase_step > 0):
                     if i and i % config['refresh_interval'] == 0 and arm != 'lqr_fixed_dynamics':
                         _, dynamics, _ = calibrate(model, config, cache, device, intervention.V)
                         intervention.A.copy_(dynamics)
@@ -260,8 +306,8 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
             loss.backward()
             phase['plant_grad_norm'] = float(torch.nn.utils.clip_grad_norm_(list(selected.values()), float("inf") if pgd else 1., error_if_nonfinite=True))
             guard(device, config['max_device_gib'])
-            projecting = admm and i % config['admm_interval'] == 0
-            previous = {name: opt.state[p]['split'].clone() for name, p in selected.items()} if projecting and i else None
+            projecting = admm and phase_step % config['admm_interval'] == 0
+            previous = {name: opt.state[p]['split'].clone() for name, p in selected.items()} if projecting and phase_step else None
             opt.step()
             if projecting:
                 phase.update(residual_stats(opt, selected, previous))
@@ -314,6 +360,8 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
     if learning_lqr and arm != 'lqr_fixed_dynamics':
         _, dynamics, _ = calibrate(model, config, cache, device, intervention.V)
         intervention.A.copy_(dynamics)
+    if arm in FROM_DENSE and pattern == 'unstructured':
+        check_unstructured(selected, sparsity)
     if pattern == "2:4" and not all(feasible_24(p) for p in selected.values()):
         raise RuntimeError("Final plant violates 2:4")
     if isinstance(intervention,SparseController):

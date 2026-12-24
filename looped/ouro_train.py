@@ -17,7 +17,7 @@ from looped.model_adapter import resolve_device
 from looped.ouro_smoke import MemoryMonitor,synchronize
 
 BASE=('dense','elsa_shared','elsa_unshared','lqr_loop','lqr_loop_fixed','lqr_all')
-RECOVERY=(*study.PGD,'elsa_recovery','lqr_joint','adapter_shared')
+RECOVERY=(*study.FROM_DENSE,*study.PGD,'elsa_recovery','lqr_joint','adapter_shared','lqr_projected_k')
 
 
 def require_feasibility(config):
@@ -86,7 +86,7 @@ def run(config,arm):
         names=config.get('training_gate_arms',['elsa_shared','elsa_unshared','lqr_loop'])
         for name in names:
             path=smoke/name/'summary.json'
-            if not path.exists() or abs(json.loads(path.read_text()).get('sparsity',0)-.5)>1e-3:
+            if not path.exists() or abs(json.loads(path.read_text()).get('sparsity',0)-config.get('sparsity',.5))>1e-3:
                 raise RuntimeError(f'Complete optimizer smoke arm {name} before the pilot')
     folder.mkdir(parents=True,exist_ok=True)
     with MemoryMonitor(device) as monitor:
@@ -117,7 +117,8 @@ def run(config,arm):
         if device.type=='mps':torch.mps.empty_cache()
         elif device.type=='cuda':torch.cuda.empty_cache()
         record['inference_timing']=overhead(config,checkpoint,arm,device)
-    record['pruning_scope_note']='Uncompressed dense reference' if arm=='dense' else ('50% of eligible recurrent Linear weights across all physical blocks' if config.get('prune_physical_layers') is None else '50% of eligible matrices only; nonselected physical layers are frozen and shared')
+    fraction = config.get('sparsity', .5)
+    record['pruning_scope_note']='Uncompressed dense reference' if arm=='dense' else (f'{fraction:.0%} of eligible recurrent Linear weights across all physical blocks' if config.get('prune_physical_layers') is None else f'{fraction:.0%} of eligible matrices only; nonselected physical layers are frozen and shared')
     record['upstream_parity']='official fixed-exit MPS parity passed at smoke depth and context' if config.get('model_type')=='ouro' else 'see ARLoop dense smoke parity report'
     if arm in ('elsa_unshared','pgd_unshared_init') and dense_path.exists():
         dense=json.loads(dense_path.read_text())['final']['nll']

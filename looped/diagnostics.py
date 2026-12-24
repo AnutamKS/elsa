@@ -67,9 +67,9 @@ def restore_policy(state, variant, plan, device, precompute_offsets=False):
     elif variant in ('lqr_loop_fixed','pgd_fixed_loop'):
         controller = FixedLoopController(state['V'].to(device), state['A'].to(device), plan,precompute_offsets=precompute_offsets)
     else:
-        if variant in ('pgd_projected_k','pgd_sparse_h','pgd_sparse_consistent'):
+        if variant in ('lqr_projected_k','pgd_projected_k','pgd_sparse_h','pgd_sparse_consistent'):
             from looped.sparse_control import SparseController
-            controller=SparseController(state['V'].to(device),state['A'].to(device),state['active'].tolist(), mode='ste' if variant=='pgd_projected_k' else 'independent',precompute_offsets=precompute_offsets)
+            controller=SparseController(state['V'].to(device),state['A'].to(device),state['active'].tolist(), mode='ste' if variant in ('pgd_projected_k','lqr_projected_k') else 'independent',precompute_offsets=precompute_offsets)
             controller.fixed_gain_mask=state['fixed_gain_mask'].to(device)
         else:
             mode={'lqr_loop_costs':'loop','lqr_diagonal_costs':'diagonal','lqr_identity_costs':'identity'}.get(variant,'full')

@@ -28,7 +28,25 @@ def project_fast_24(weight,importance=None):
     return weight.masked_fill(~mask,0),mask
 
 
+@torch.no_grad()
+def project_unstructured(weight, sparsity, importance=None):
+    # Keep exact counts even when BF16 scores tie at the cutoff.
+    device = weight.device
+    work = weight.cpu() if device.type == 'mps' else weight
+    scores = work.float().abs()
+    if importance is not None:
+        scores.square_().mul_(importance.to(work.device, dtype=torch.float32))
+    keep = work.numel() - int(work.numel() * sparsity)
+    indices = scores.flatten().topk(keep, sorted=False).indices
+    result = torch.zeros_like(work, memory_format=torch.contiguous_format)
+    result.view(-1)[indices] = work.flatten()[indices]
+    return result.to(device)
+
+
 def elsa_fast_projection(w,sparsity,prune_n=0,prune_m=0,importance_matrix=None,comparison_group='layer'):
+    if prune_n == prune_m == 0 and comparison_group == 'layer':
+        importance_matrix = [None] * len(w) if importance_matrix is None else importance_matrix
+        return [project_unstructured(p, sparsity, a) for p, a in zip(w, importance_matrix)]
     if (prune_n,prune_m)!=(2,4) or sparsity!=.5:
         from lib.utils import projection
         return projection(w,sparsity,prune_n,prune_m,importance_matrix,comparison_group=comparison_group)

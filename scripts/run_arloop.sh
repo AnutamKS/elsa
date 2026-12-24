@@ -24,9 +24,13 @@ PY
     for arm in dense pgd_shared_init pgd_unshared_init pgd_plant pgd_dense pgd_sparse_consistent; do
       "$python_bin" -m looped.ouro_train --config configs/smoke_arloop.yaml --arm "$arm"
     done ;;
+  followup)
+    shift
+    "$python_bin" -m looped.arloop_followup "$@"
+    exec "$python_bin" -m looped.arloop_report "$@" ;;
   pilot)
     for arm in dense pgd_shared_init pgd_unshared_init pgd_plant pgd_dense pgd_fixed_loop pgd_adapter_shared pgd_projected_k pgd_sparse_h pgd_sparse_consistent; do
       "$python_bin" -m looped.ouro_train --config configs/pilot_arloop.yaml --arm "$arm"
     done ;;
-  *) printf 'Usage: %s {download|dense-smoke|smoke|pilot}\n' "$0" ;;
+  *) printf 'Usage: %s {download|dense-smoke|smoke|pilot|followup [--sequences N]}\n' "$0" ;;
 esac
