@@ -29,7 +29,9 @@ DIRECT = ('actadd_shared', 'actadd_loop', 'adapter_shared', 'adapter_loop',
 LQR = ('lqr_controller_only', 'lqr_fixed_mask', 'lqr_joint', 'lqr_fixed_costs',
        'lqr_no_disturbance', 'lqr_static_residuals', 'lqr_fixed_dynamics',
        'lqr_diagonal_costs', 'lqr_loop_costs', 'lqr_identity_costs', 'lqr_perp')
-PGD = ('pgd_shared_init', 'pgd_unshared_init','pgd_plant', 'pgd_dense', 'pgd_projected_k', 'pgd_sparse_h', 'pgd_sparse_consistent')
+PGD = ('pgd_shared_init', 'pgd_unshared_init', 'pgd_plant', 'pgd_dense',
+       'pgd_fixed_loop', 'pgd_adapter_shared', 'pgd_projected_k', 'pgd_sparse_h',
+       'pgd_sparse_consistent')
 ARMS = ('elsa_recovery', 'shared_to_unshared', 'elsa_shared_budget', 'elsa_unshared_budget', *DIRECT, *LQR, *PGD)
 
 
@@ -325,10 +327,13 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
     save_weights(out / 'weights.pt', selected, intervention)
     final = projected_final
     if pgd and config.get('fixed_mask_recovery_steps',0):
-        masks={name:project_24(p)[1] for name,p in selected.items()}
         if isinstance(intervention,SparseController): intervention.freeze_support()
         recovery=MasterPGD(selected.values(),lr=config.get('pgd_lr',config['lr'])) if config.get('model_type') in ('ouro','arloop') else torch.optim.SGD(selected.values(),lr=config.get('pgd_lr',config['lr']))
-        if isinstance(recovery,MasterPGD):recovery.freeze_support()
+        if isinstance(recovery,MasterPGD):
+            recovery.freeze_support()
+            masks={}
+        else:
+            masks={name:project_24(p)[1] for name,p in selected.items()}
         for n in tqdm(range(config['fixed_mask_recovery_steps']),desc='PGD fixed-support recovery'):
             i=n%len(train);batch=train[i:i+1].to(device)
             record=cache_record(cache,i,device) if learning_lqr else None
@@ -339,7 +344,7 @@ def run(config, arm, *, steps=None, output_root=None, source_root=None):
             loss,phase=objective(model,intervention,batch,i,config,record,target)
             loss.backward();recovery.step()
             with torch.no_grad():
-                for name,p in selected.items():p.masked_fill_(~masks[name],0)
+                for name,mask in masks.items():selected[name].masked_fill_(~mask,0)
             if intervention is not None:
                 set_plant_trainability(model,selected,False)
                 target=torch.stack(residuals(model,record,i,config['seed']),dim=-2)@intervention.V if learning_lqr else None

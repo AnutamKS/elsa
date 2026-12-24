@@ -17,7 +17,7 @@ from looped.model_adapter import resolve_device
 from looped.ouro_smoke import MemoryMonitor,synchronize
 
 BASE=('dense','elsa_shared','elsa_unshared','lqr_loop','lqr_loop_fixed','lqr_all')
-RECOVERY=('pgd_shared_init','pgd_unshared_init','pgd_adapter_shared','pgd_fixed_loop','elsa_recovery','lqr_joint','adapter_shared','pgd_plant','pgd_dense','pgd_projected_k','pgd_sparse_h','pgd_sparse_consistent')
+RECOVERY=(*study.PGD,'elsa_recovery','lqr_joint','adapter_shared')
 
 
 def require_feasibility(config):
